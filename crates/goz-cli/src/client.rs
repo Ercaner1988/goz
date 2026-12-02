@@ -19,9 +19,17 @@ use goz_core::proto::{
 /// owner is the elevated daemon before any request is sent.
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 
-/// How long to wait for the daemon's reply before giving up (a wedged-but-alive
-/// daemon must not hang the client forever).
-const READ_DEADLINE: Duration = Duration::from_secs(30);
+/// How long to wait for the FIRST byte of the daemon's reply. A broad query
+/// (a whole volume) is collected and ordered before its first page is sent, so
+/// this is the "query too broad for one request" signal: the caller may then
+/// partition the scope (see `main.rs`) instead of failing.
+pub(crate) const FIRST_BYTE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Once the reply is streaming, how long the daemon may stay silent before the
+/// client gives up. Progress-based, not absolute: a multi-million-row export
+/// that keeps delivering pages never times out, while a wedged-but-alive daemon
+/// still cannot hang the client forever.
+const IDLE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Poll interval while waiting for a reply (see [`Client::request`]).
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -33,8 +41,11 @@ pub(crate) enum ClientError {
     /// A server is listening on the pipe but is not the trusted elevated daemon
     /// (owner is not SYSTEM / Administrators), a possible squatter.
     Untrusted,
-    /// The daemon replied with something malformed or timed out.
+    /// The daemon replied with something malformed, or went silent mid-reply.
     Protocol(String),
+    /// No reply byte arrived within the first-byte deadline. The connection is
+    /// unusable afterwards (the late reply may still arrive on it): reconnect.
+    FirstByteTimeout,
 }
 
 pub(crate) struct Client {
@@ -111,10 +122,16 @@ impl Client {
     ///
     /// A `Results` response may span multiple frames (the daemon pages large
     /// result sets, setting `more` on all but the last); these are accumulated
-    /// transparently into a single [`Response::Results`]. The read deadline is
-    /// enforced by polling `PeekNamedPipe` rather than issuing a blocking read,
-    /// so a wedged-but-alive daemon cannot hang the client past [`READ_DEADLINE`].
-    pub(crate) fn request(&mut self, req: &Request) -> Result<Response, ClientError> {
+    /// transparently into a single [`Response::Results`]. The deadlines are
+    /// enforced by polling `PeekNamedPipe` rather than issuing a blocking read:
+    /// `first_byte` bounds the wait for the reply to start
+    /// ([`ClientError::FirstByteTimeout`]), [`IDLE_DEADLINE`] bounds any silence
+    /// after it has started.
+    pub(crate) fn request(
+        &mut self,
+        req: &Request,
+        first_byte: Duration,
+    ) -> Result<Response, ClientError> {
         let mut out = Vec::new();
         encode_request(req, &mut out);
         self.pipe
@@ -126,7 +143,8 @@ impl Client {
         // of MB, so fewer, bigger reads cut syscall overhead. Heap (not stack) so
         // the size can grow without risking the main thread's 1 MiB stack.
         let mut buf = vec![0u8; 256 * 1024];
-        let deadline = Instant::now() + READ_DEADLINE;
+        let mut deadline = Instant::now() + first_byte;
+        let mut started = false;
         let mut merged: Option<QueryResults> = None;
         loop {
             match decoder.next_frame() {
@@ -154,7 +172,12 @@ impl Client {
                 Err(e) => return Err(ClientError::Protocol(e.to_string())),
             }
             if Instant::now() > deadline {
-                return Err(ClientError::Protocol("daemon did not reply in time".into()));
+                if !started {
+                    return Err(ClientError::FirstByteTimeout);
+                }
+                return Err(ClientError::Protocol(
+                    "daemon stopped replying mid-stream".into(),
+                ));
             }
             // Poll for available bytes instead of a blocking ReadFile, so the
             // deadline above is actually enforceable against a stuck daemon.
@@ -171,6 +194,9 @@ impl Client {
             if n == 0 {
                 return Err(ClientError::Protocol("daemon closed the connection".into()));
             }
+            // Progress: the reply is flowing, so the silence budget restarts.
+            started = true;
+            deadline = Instant::now() + IDLE_DEADLINE;
             decoder.feed(&buf[..n]);
         }
     }

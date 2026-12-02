@@ -639,6 +639,69 @@ fn fold(bytes: &[u8]) -> Vec<u8> {
     crate::fold::fold(bytes)
 }
 
+/// Evaluates `parsed` against ONE entry described from outside the index, with
+/// exactly the predicates [`Scan::evaluate`] applies to an indexed entry: kind,
+/// size, name terms, wildcards, extension and path terms (scope and the
+/// orphan/presentability check are the caller's business).
+///
+/// `name` is the raw file name and `rel_path` the VOLUME-RELATIVE path
+/// (`Users\me\x.txt`, no mount prefix), both WTF-8: the engine matches path
+/// terms against `path_of`, which has no mount prefix. `size` is `None` for a
+/// directory or an unknown size (a size filter then rejects, as in the engine).
+///
+/// Used by a client that partitions a too-broad scope: the daemon answers each
+/// child folder's subtree, and the scope folder's own direct entries are
+/// filtered here, so the union equals the unpartitioned query's match set. The
+/// `entry_matches_agrees_with_engine` test pins the two to each other.
+pub fn entry_matches(
+    parsed: &ParsedQuery,
+    name: &[u8],
+    rel_path: &[u8],
+    is_dir: bool,
+    size: Option<u64>,
+) -> bool {
+    if !kind_matches(parsed.filters.kind, is_dir) {
+        return false;
+    }
+    if !size_matches(parsed.filters.size, size) {
+        return false;
+    }
+    let hay_name: Cow<'_, [u8]> = if parsed.match_case {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(fold(name))
+    };
+    if !parsed
+        .name_terms
+        .iter()
+        .all(|t| memmem::find(&hay_name, t).is_some())
+    {
+        return false;
+    }
+    if !parsed.wildcards.iter().all(|w| w.matches(&hay_name)) {
+        return false;
+    }
+    let mut scratch = Vec::new();
+    if !ext_matches(&parsed.filters, name, &mut scratch) {
+        return false;
+    }
+    if !parsed.path_terms.is_empty() {
+        let hay_path: Cow<'_, [u8]> = if parsed.match_case {
+            Cow::Borrowed(rel_path)
+        } else {
+            Cow::Owned(fold(rel_path))
+        };
+        if !parsed
+            .path_terms
+            .iter()
+            .all(|t| memmem::find(&hay_path, t).is_some())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Is `node` a descendant of `root`? Memoized parent walk.
 fn in_scope(
     index: &VolumeIndex,
@@ -1174,6 +1237,85 @@ mod tests {
             run(&idx, "Report ext:PDF case:"),
             vec!["docs\\sub\\Report.PDF"]
         );
+    }
+
+    /// `entry_matches` (the index-free predicate a partitioning client applies to
+    /// a scope folder's direct entries) must select exactly the set the engine
+    /// selects, for every predicate kind: name terms, wildcards, ext, size, kind,
+    /// path terms (volume-relative!) and case.
+    #[test]
+    fn entry_matches_agrees_with_engine() {
+        let mut idx = sample_index();
+        let root = NTFS_ROOT_FRN;
+        for r in [
+            enum_rec(frn(105), root, "Ödev Notları", true),
+            enum_rec(frn(106), frn(105), "İŞ.txt", false),
+            enum_rec(frn(107), frn(105), "rapor.tar.gz", false),
+            enum_rec(frn(108), frn(101), "noext", false),
+        ] {
+            idx.insert_enum(&r);
+        }
+        set_size(&mut idx, frn(106), 10);
+        set_size(&mut idx, frn(107), 5000);
+        let every = run_query(
+            &idx,
+            &parse_query("").unwrap(),
+            None,
+            SortSpec::default(),
+            0,
+            None,
+        );
+        assert!(every.hits.len() >= 9);
+        for q in [
+            "",
+            "report",
+            "REPORT",
+            "o",
+            "o t",
+            "*.pdf",
+            "*.PDF case:",
+            "r*",
+            "?????.txt",
+            "ext:pdf",
+            "ext:txt;gz",
+            "ext:gz",
+            "size:>1kb",
+            "size:<300",
+            "file:",
+            "folder:",
+            "folder: o",
+            "docs\\sub",
+            "docs\\",
+            "\\report",
+            "ödev",
+            "iş",
+            "Report case:",
+            "report case:",
+            "noext",
+            "file: ext:txt notes",
+        ] {
+            let parsed = parse_query(q).unwrap();
+            let engine: BTreeSet<Vec<u8>> =
+                run_query(&idx, &parsed, None, SortSpec::default(), 0, None)
+                    .hits
+                    .into_iter()
+                    .map(|h| h.path)
+                    .collect();
+            let filtered: BTreeSet<Vec<u8>> = every
+                .hits
+                .iter()
+                .filter(|h| {
+                    let ns = h
+                        .path
+                        .iter()
+                        .rposition(|&b| b == b'\\')
+                        .map_or(0, |i| i + 1);
+                    entry_matches(&parsed, &h.path[ns..], &h.path, h.is_dir, h.size)
+                })
+                .map(|h| h.path.clone())
+                .collect();
+            assert_eq!(engine, filtered, "query {q:?}");
+        }
     }
 
     // -- oracle property test --------------------------------------------

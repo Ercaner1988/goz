@@ -19,6 +19,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(windows)]
 mod client;
+#[cfg(windows)]
+mod partition;
 
 use goz_core::escompat::parse_argv;
 use std::process::ExitCode;
@@ -47,6 +49,7 @@ use win::execute;
 #[cfg(windows)]
 mod win {
     use super::client::{Client, ClientError};
+    use super::partition::{FetchError, Partitioner, first_byte_deadline};
     use goz_core::escompat::EsPlan;
     use goz_core::output::{CsvOptions, CsvRow, filetime_to_unix_ms, write_csv};
     use goz_core::proto::{QueryRequest, QueryResults, Request, Response};
@@ -94,6 +97,10 @@ mod win {
                 );
                 return Err(ExitCode::from(9));
             }
+            Err(ClientError::FirstByteTimeout) => {
+                eprintln!("goz: daemon did not reply in time");
+                return Err(ExitCode::from(7));
+            }
             Err(ClientError::Protocol(m)) => {
                 eprintln!("goz: {m}");
                 return Err(ExitCode::from(7));
@@ -104,28 +111,49 @@ mod win {
             return status(&mut connection);
         }
 
-        let request = Request::Query(build_query(&plan));
-        let results = match connection.request(&request) {
-            Ok(Response::Results(r)) => r,
-            Ok(Response::Error { message, .. }) => {
+        let request = build_query(&plan);
+        // Parsed client-side only to filter a partitioned scope's direct entries;
+        // a query the daemon would reject is reported by the daemon (exit 4).
+        let parsed = goz_core::query::parse_query(&request.query).ok();
+        let fetched = match &parsed {
+            Some(parsed) => {
+                Partitioner::new(&request, parsed, plan.insecure_no_server_check).fetch(connection)
+            }
+            None => {
+                let mut connection = connection;
+                match connection.request(&Request::Query(request.clone()), first_byte_deadline()) {
+                    Ok(Response::Results(r)) => Ok(r),
+                    Ok(Response::Error { message, .. }) => Err(FetchError::Daemon(message)),
+                    Ok(_) => Err(FetchError::Unexpected),
+                    Err(e) => Err(FetchError::Client(e)),
+                }
+            }
+        };
+        let results = match fetched {
+            Ok(r) => r,
+            Err(FetchError::Daemon(message)) => {
                 eprintln!("goz: {message}");
                 return Err(ExitCode::from(4));
             }
-            Ok(_) => {
+            Err(FetchError::Unexpected) => {
                 eprintln!("goz: unexpected reply from daemon");
                 return Err(ExitCode::from(7));
             }
-            Err(ClientError::Protocol(m)) => {
+            Err(FetchError::Client(ClientError::FirstByteTimeout)) => {
+                eprintln!("goz: daemon did not reply in time");
+                return Err(ExitCode::from(7));
+            }
+            Err(FetchError::Client(ClientError::Protocol(m))) => {
                 eprintln!("goz: {m}");
                 return Err(ExitCode::from(7));
             }
-            Err(ClientError::Unreachable) => {
+            Err(FetchError::Client(ClientError::Unreachable)) => {
                 eprintln!(
                     "Error 8: Everything IPC window not found. Please make sure Everything is running."
                 );
                 return Err(ExitCode::from(8));
             }
-            Err(ClientError::Untrusted) => {
+            Err(FetchError::Client(ClientError::Untrusted)) => {
                 eprintln!("goz: pipe server not trusted");
                 return Err(ExitCode::from(9));
             }
@@ -278,7 +306,7 @@ mod win {
     }
 
     fn status(connection: &mut Client) -> Result<ExitCode, ExitCode> {
-        match connection.request(&Request::Status) {
+        match connection.request(&Request::Status, super::client::FIRST_BYTE_DEADLINE) {
             Ok(Response::Status(s)) => {
                 // Locked writeln! that tolerates a broken pipe (`goz --status | head`)
                 // instead of println!, which panics on any stdout write error.
@@ -364,6 +392,10 @@ mod win {
             }
             Ok(_) => {
                 eprintln!("goz: unexpected reply to status");
+                Err(ExitCode::from(7))
+            }
+            Err(ClientError::FirstByteTimeout) => {
+                eprintln!("goz: daemon did not reply in time");
                 Err(ExitCode::from(7))
             }
             Err(ClientError::Protocol(m)) => {

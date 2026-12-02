@@ -69,6 +69,8 @@ goz --json kernel32.dll
 goz --status
 ```
 
+Broad exports work at any size. The client waits up to 30 s for a reply to *start*, then only times out if the daemon goes silent for 30 s mid-stream, so a whole-volume export (`goz -path C:\ -export-csv all.csv ""`, ~6.8M rows in ~25 s here) completes. If a scope is too broad for the reply to start in time, the client partitions it automatically: each subfolder is queried on its own (recursively), the folder's direct entries are filtered client-side with the engine's own predicate (`goz_core::query::entry_matches`), and the union is re-sorted and limited, so the match set is the same; only rows with equal sort keys may order differently. `GOZ_FIRST_BYTE_MS` overrides the 30 s start budget (tuning, tests).
+
 `goz` accepts a subset of `es.exe` flags (`-path`, `-n` / `-max-results`, the `-sort` family, `-size`, `-dm`, `-export-csv`, and the CSV-shape switches) and matches `es.exe`'s exit codes. Unsupported switches exit `6`, the same as `es.exe`.
 
 ## Performance
