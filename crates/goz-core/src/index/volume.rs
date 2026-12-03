@@ -536,13 +536,29 @@ impl VolumeIndex {
     /// by component. Every candidate under the hash is verified against the
     /// real folded name, so a collision costs one extra compare, never a
     /// wrong directory.
-    pub fn child_dir(&self, parent: EntryIdx, folded_name: Vec<u8>) -> Option<EntryIdx> {
+    ///
+    /// The folded name is the accent-insensitive MATCH fold, so siblings `Özet`
+    /// and `Ozet` share a key. `raw_name` (the component as typed) breaks that
+    /// tie by the accent-keeping case fold; with a single candidate the typed
+    /// accents need not match ("ozet" still scopes to `Özet`).
+    pub fn child_dir(&self, parent: EntryIdx, raw_name: &[u8]) -> Option<EntryIdx> {
+        let folded_name = crate::fold::fold(raw_name);
         let key = (parent, dir_key_hash(&folded_name));
         let cands = self.dir_children.get(&key)?;
-        cands
+        let mut eslesen = cands
             .iter()
             .copied()
-            .find(|&d| self.folded_name(d) == folded_name.as_slice())
+            .filter(|&d| self.folded_name(d) == folded_name.as_slice());
+        let ilk = eslesen.next()?;
+        let Some(ikinci) = eslesen.next() else {
+            return Some(ilk);
+        };
+        let tam = crate::fold::fold_case(raw_name);
+        [ilk, ikinci]
+            .into_iter()
+            .chain(eslesen)
+            .find(|&d| crate::fold::fold_case(self.entry(d).name()) == tam)
+            .or(Some(ilk))
     }
 
     /// Read access to a live entry's fields (for the query engine / tests).

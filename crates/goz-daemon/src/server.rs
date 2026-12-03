@@ -532,6 +532,8 @@ fn scope_entry_valid(index: &goz_core::index::VolumeIndex, entry: EntryIdx, rel:
     ) {
         return false;
     }
+    // Match fold is enough: the cache is keyed by the exact `rel` bytes, so a
+    // request naming `Ozet` never reuses an entry resolved for `Özet`.
     goz_core::fold::fold(&buf) == goz_core::fold::fold(rel)
 }
 

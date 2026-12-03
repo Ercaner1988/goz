@@ -835,9 +835,9 @@ pub fn resolve_scope(index: &VolumeIndex, path: &[u8], match_case: bool) -> Opti
     if !match_case {
         let mut cur = index.root();
         for comp in components {
-            // Move the folded bytes into the lookup key instead of re-cloning
-            // them inside `child_dir` (which previously took `&[u8]`).
-            cur = index.child_dir(cur, fold(comp))?;
+            // `child_dir` folds the component itself and needs the raw bytes
+            // to tell accent-only sibling twins (`Özet`/`Ozet`) apart.
+            cur = index.child_dir(cur, comp)?;
         }
         return Some(cur);
     }
@@ -1117,6 +1117,34 @@ mod tests {
             .map(|h| crate::wtf8::to_string_lossy(&h.path))
             .collect();
         assert_eq!(paths, vec!["docs\\sub\\Report.PDF"]); // descendants only, not "docs\sub" itself
+    }
+
+    /// Turkish names match without their accents, and accent-only sibling
+    /// folders stay distinct as scopes (typed accents pick the twin).
+    #[test]
+    fn accents_fold_for_names_but_scope_twins_stay_distinct() {
+        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
+        let root = NTFS_ROOT_FRN;
+        for r in [
+            enum_rec(frn(100), root, "Özet", true),
+            enum_rec(frn(101), root, "Ozet", true),
+            enum_rec(frn(102), frn(100), "hikâye.docx", false),
+            enum_rec(frn(103), frn(101), "düz.txt", false),
+            enum_rec(frn(104), root, "Kâtip", true),
+            enum_rec(frn(105), frn(104), "a.txt", false),
+        ] {
+            idx.insert_enum(&r);
+        }
+        assert_eq!(run(&idx, "hikaye"), vec!["Özet\\hikâye.docx"]);
+        assert_eq!(run(&idx, "HİKÂYE"), vec!["Özet\\hikâye.docx"]);
+        let ad = |e| crate::wtf8::to_string_lossy(idx.entry(e).name());
+        assert_eq!(
+            ad(resolve_scope(&idx, "özet".as_bytes(), false).unwrap()),
+            "Özet"
+        );
+        assert_eq!(ad(resolve_scope(&idx, b"OZET", false).unwrap()), "Ozet");
+        // A single candidate scopes without typed accents.
+        assert_eq!(ad(resolve_scope(&idx, b"katip", false).unwrap()), "Kâtip");
     }
 
     #[test]
