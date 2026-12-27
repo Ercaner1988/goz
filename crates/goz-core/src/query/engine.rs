@@ -11,7 +11,7 @@ use super::parse::{CodePointBuf, Filters, Kind, ParsedQuery, SizeRange};
 use crate::index::VolumeIndex;
 use crate::types::{EntryIdx, SortDir, SortKey, SortSpec};
 use memchr::memmem;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -55,6 +55,9 @@ pub struct CompiledQuery<'a> {
     /// scan. `None` when nothing offers a usable literal (then the query
     /// iterates every entry).
     prefilter: Option<Vec<u8>>,
+    /// Index in `name_finders` that equals `prefilter` (so name-level checks
+    /// skip running the same `memmem` twice on case-insensitive queries).
+    prefilter_name_idx: Option<usize>,
 }
 
 impl<'a> CompiledQuery<'a> {
@@ -67,17 +70,19 @@ impl<'a> CompiledQuery<'a> {
         // exactly one owned Vec at the end instead of cloning every name term
         // and discarding all but the longest.
         let mut prefilter: Option<Cow<'a, [u8]>> = None;
-        let mut consider = |cand: Cow<'a, [u8]>| {
-            if cand.len() > prefilter.as_ref().map_or(0, |c| c.len()) {
-                prefilter = Some(cand);
+        let mut prefilter_name_idx: Option<usize> = None;
+        for (i, term) in parsed.name_terms.iter().enumerate() {
+            if term.len() > prefilter.as_ref().map_or(0, |c| c.len()) {
+                prefilter = Some(Cow::Borrowed(term.as_slice()));
+                prefilter_name_idx = Some(i);
             }
-        };
-        for term in &parsed.name_terms {
-            consider(Cow::Borrowed(term.as_slice()));
         }
         for w in &parsed.wildcards {
-            if let Some(lit) = w.longest_literal() {
-                consider(Cow::Owned(lit));
+            if let Some(lit) = w.longest_literal()
+                && lit.len() > prefilter.as_ref().map_or(0, |c| c.len())
+            {
+                prefilter = Some(Cow::Owned(lit));
+                prefilter_name_idx = None;
             }
         }
         // A single `ext:` value contributes `.ext`, which every match's name
@@ -91,7 +96,10 @@ impl<'a> CompiledQuery<'a> {
             let mut lit = Vec::with_capacity(exts[0].len() + 1);
             lit.push(b'.');
             lit.extend_from_slice(&exts[0]);
-            consider(Cow::Owned(lit));
+            if lit.len() > prefilter.as_ref().map_or(0, |c| c.len()) {
+                prefilter = Some(Cow::Owned(lit));
+                prefilter_name_idx = None;
+            }
         }
 
         Self {
@@ -106,6 +114,7 @@ impl<'a> CompiledQuery<'a> {
                 .map(|t| memmem::Finder::new(t.as_slice()))
                 .collect(),
             prefilter: prefilter.map(Cow::into_owned),
+            prefilter_name_idx,
         }
     }
 }
@@ -205,7 +214,11 @@ pub fn run_query_unsorted(
 /// old path cost ~300 ms on a broad query over 3.9M entries because every
 /// candidate on the volume paid an ancestry check; the walk touches only
 /// the folder.
-const SUBTREE_WALK_MAX: usize = 200_000;
+/// Folder-scoped subtree walk ceiling scales with volume size so medium
+/// monorepo roots (e.g. ~670k entries on a 5.2M volume) stay on the subtree
+/// walk instead of falling back to a full-volume scan + ancestry checks.
+const SUBTREE_WALK_MIN: usize = 200_000;
+const SUBTREE_WALK_MAX: usize = 1_500_000;
 
 /// Largest page (`offset + limit`) whose best candidates are kept while scanning
 /// instead of after it. Bigger pages, and "everything" asked as a number, keep
@@ -219,8 +232,6 @@ struct Scan<'q> {
     parsed: &'q ParsedQuery,
     compiled: CompiledQuery<'q>,
     scope_memo: FxHashMap<EntryIdx, bool>,
-    /// Per parent directory: does it have a presentable path (`path_status` Ok)?
-    dir_ok: FxHashMap<EntryIdx, bool>,
     /// Per-candidate scratch buffers, allocated once and reused across the scan
     /// so wildcard decoding and extension folding don't heap-allocate per hit.
     cp_buf: CodePointBuf,
@@ -235,24 +246,174 @@ struct Scan<'q> {
     /// at 2k candidates; the page is unchanged because the best `k` of the
     /// best-`k`-so-far plus the rest is the best `k` overall.
     keep: Option<(usize, SortSpec)>,
+    /// Current `k`-th best entry when `keep` is active with `SortKey::Name`
+    /// and has truncated at least once: lets name-id scans reject strictly
+    /// worse names without allocating `Candidate`s or re-running quickselect.
+    name_cutoff: Option<EntryIdx>,
+    /// Directory-first `path:` fast path: when true, the current entry is known
+    /// to live strictly under a directory whose full path already satisfied all
+    /// `path_terms`, so `evaluate` skips reconstructing the path.
+    skip_path_terms: bool,
 }
 
 impl Scan<'_> {
+    #[inline]
     fn offer(&mut self, idx: EntryIdx, scope: Option<EntryIdx>) {
+        self.offer_inner(idx, scope, false);
+    }
+
+    #[inline]
+    fn offer_inner(&mut self, idx: EntryIdx, scope: Option<EntryIdx>, name_checked: bool) {
         if self.index.is_synthetic(idx) {
             return;
         }
-        let Some(c) = self.evaluate(idx, scope) else {
+        let Some(c) = self.evaluate(idx, scope, name_checked) else {
             return;
         };
         self.total += 1;
+        if let Some((_, sort)) = self.keep
+            && sort.key == SortKey::Name
+            && let Some(cutoff_idx) = self.name_cutoff
+        {
+            let ord = self
+                .index
+                .folded_name(idx)
+                .cmp(self.index.folded_name(cutoff_idx));
+            let dominated = match sort.dir {
+                SortDir::Asc => ord.is_gt(),
+                SortDir::Desc => ord.is_lt(),
+            };
+            if dominated {
+                return;
+            }
+        }
         self.candidates.push(c);
-        if let Some((k, sort)) = self.keep {
+        if let Some((k, sort)) = self.keep
+            && self.candidates.len() >= 2 * k
+        {
             let ix = self.index;
             goz_bellek::keep_best(&mut self.candidates, k, |a, b| {
                 cmp_candidate(ix, sort, a, b)
             });
+            if sort.key == SortKey::Name && self.candidates.len() == k {
+                self.name_cutoff = Some(self.candidates[k - 1].idx);
+            }
         }
+    }
+
+    /// Offers every live entry carrying `id` after the caller has already
+    /// verified all name, wildcard, and extension predicates against `id`.
+    /// When a `SortKey::Name` cutoff strictly beats this name, only `total` is
+    /// updated (O(1) via `refcount` when no entry-level filters apply).
+    fn offer_name_id(&mut self, id: crate::index::store::NameId, scope: Option<EntryIdx>) {
+        if let Some((_, sort)) = self.keep
+            && sort.key == SortKey::Name
+            && let Some(cutoff_idx) = self.name_cutoff
+        {
+            let ord = self
+                .index
+                .folded_name_by_id(id)
+                .cmp(self.index.folded_name(cutoff_idx));
+            let dominated = match sort.dir {
+                SortDir::Asc => ord.is_gt(),
+                SortDir::Desc => ord.is_lt(),
+            };
+            if dominated {
+                let no_entry_filters = scope.is_none()
+                    && self.parsed.filters.kind.is_none()
+                    && self.parsed.filters.size.is_none()
+                    && self.parsed.path_terms.is_empty();
+                if no_entry_filters {
+                    self.total += self.index.presentable_name_count(id) as u64;
+                    return;
+                }
+                for idx in self.index.name_chain(id) {
+                    if !self.index.is_synthetic(idx) && self.evaluate_entry_only(idx, scope) {
+                        self.total += 1;
+                    }
+                }
+                return;
+            }
+        }
+        for idx in self.index.name_chain(id) {
+            self.offer_inner(idx, scope, true);
+        }
+    }
+
+    /// Entry-level predicate check (kind, size, scope, orphans, path_terms)
+    /// used when name/wildcard/ext already passed and a name cutoff rejected
+    /// the candidate from the top-`k` page.
+    fn evaluate_entry_only(&mut self, idx: EntryIdx, scope: Option<EntryIdx>) -> bool {
+        let Self {
+            index,
+            parsed,
+            compiled,
+            scope_memo,
+            skip_path_terms,
+            ..
+        } = self;
+        let (index, parsed) = (*index, *parsed);
+        let entry = index.entry(idx);
+        if !kind_matches(parsed.filters.kind, entry.is_dir()) {
+            return false;
+        }
+        if !size_matches(parsed.filters.size, entry.size()) {
+            return false;
+        }
+        if let Some(root) = scope
+            && !in_scope(index, idx, root, scope_memo)
+        {
+            return false;
+        }
+        if !index.is_presentable(idx) {
+            return false;
+        }
+        if !parsed.path_terms.is_empty() && !*skip_path_terms {
+            let mut buf = Vec::new();
+            if !matches!(index.path_of(idx, &mut buf), crate::index::PathStatus::Ok) {
+                return false;
+            }
+            let folded_p = if parsed.match_case { buf } else { fold(&buf) };
+            if !compiled
+                .path_finders
+                .iter()
+                .all(|f| f.find(&folded_p).is_some())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks name, wildcard, and extension predicates once per interned
+    /// `NameId` before expanding its same-name chain.
+    fn name_id_matches(
+        &mut self,
+        id: crate::index::store::NameId,
+        skip_name_idx: Option<usize>,
+    ) -> bool {
+        let hay_name = self.index.folded_name_by_id(id);
+        for (i, f) in self.compiled.name_finders.iter().enumerate() {
+            if skip_name_idx == Some(i) {
+                continue;
+            }
+            if f.find(hay_name).is_none() {
+                return false;
+            }
+        }
+        if !self
+            .parsed
+            .wildcards
+            .iter()
+            .all(|w| w.matches_into(hay_name, &mut self.cp_buf))
+        {
+            return false;
+        }
+        ext_matches(
+            &self.parsed.filters,
+            self.index.raw_name(id),
+            &mut self.ext_scratch,
+        )
     }
 }
 
@@ -282,12 +443,13 @@ fn run_query_impl(
         parsed,
         compiled: CompiledQuery::new(parsed),
         scope_memo: FxHashMap::default(),
-        dir_ok: FxHashMap::default(),
         cp_buf: CodePointBuf::new(),
         ext_scratch: Vec::new(),
         candidates: Vec::new(),
         total: 0,
         keep,
+        name_cutoff: None,
+        skip_path_terms: false,
     };
 
     // Folder scope: walk the scope subtree via the child chains, so cost
@@ -295,15 +457,17 @@ fn run_query_impl(
     // `evaluate` runs without the scope (its ancestry walk is the expensive
     // part this path exists to avoid); every other predicate is identical to
     // the scan paths below. Oversized scopes abort to those paths.
+    let subtree_max = (index.len() / 4).clamp(SUBTREE_WALK_MIN, SUBTREE_WALK_MAX);
     let mut subtree_done = false;
     if let Some(root) = scope {
         let mut visited = 0usize;
         subtree_done = true;
         for idx in index.subtree_entries(root) {
             visited += 1;
-            if visited > SUBTREE_WALK_MAX {
+            if visited > subtree_max {
                 scan.candidates.clear();
                 scan.total = 0;
+                scan.name_cutoff = None;
                 subtree_done = false;
                 break;
             }
@@ -315,27 +479,43 @@ fn run_query_impl(
     // folded arena for the prefilter literal and verify the rest per hit.
     if subtree_done {
         // Scoped walk answered the query; the scan paths are skipped.
+    } else if parsed.name_terms.is_empty()
+        && parsed.wildcards.is_empty()
+        && let Some(exts) = parsed.filters.ext.as_ref()
+    {
+        // Extension-index fast path: single or multi-`ext:` queries jump
+        // directly to matching `NameId`s instead of scanning every live entry.
+        // Always case-insensitive (es semantics), so works under `case:` too.
+        let mut seen_hashes: SmallVec<[u64; 16]> = SmallVec::new();
+        for ext in exts {
+            if ext.is_empty() {
+                continue;
+            }
+            let h = {
+                use core::hash::{Hash, Hasher};
+                let mut hasher = rustc_hash::FxHasher::default();
+                ext.hash(&mut hasher);
+                hasher.finish()
+            };
+            if seen_hashes.contains(&h) {
+                continue;
+            }
+            seen_hashes.push(h);
+            for &id in index.ext_name_ids(ext) {
+                if ext_matches(&parsed.filters, index.raw_name(id), &mut scan.ext_scratch) {
+                    scan.offer_name_id(id, scope);
+                }
+            }
+        }
     } else if !parsed.match_case
         && let Some(needle) = scan.compiled.prefilter.clone()
     {
         let driver = memmem::Finder::new(&needle);
-        // The haystack holds each distinct name ONCE (names are interned), so
-        // the scan cost is proportional to the unique-name bytes (~1/3 of the
-        // total on a real volume) and a hit fans out to every entry bearing
-        // the name through its same-name chain. The chains are exact, so no
-        // per-candidate staleness guard is needed.
+        let skip_name_idx = scan.compiled.prefilter_name_idx;
         let hay = index.folded_bytes();
         let pairs = index.name_pairs();
-        // Merge-walk: both the `memmem` hits and `pairs[id].folded.off` are
-        // ascending, so a forward cursor maps each hit to its name id in
-        // amortized O(1) with no per-hit binary search (which cache-thrashes
-        // at scale). The first hit seeds the cursor with one binary search so
-        // a rare term whose matches start deep in the arena doesn't pay a
-        // full-length forward scan.
         let mut cursor = 0usize;
         let mut seeded = false;
-        // A name is a contiguous NUL-separated region, so repeated hits in
-        // one name are adjacent: a single "same as last" check dedups them.
         let mut last_id = u32::MAX;
         for pos in driver.find_iter(hay) {
             let pos = pos as u32;
@@ -357,7 +537,107 @@ fn run_query_impl(
                 continue; // driver term appears twice in one name
             }
             last_id = id;
-            for idx in index.name_chain(id) {
+            if !scan.name_id_matches(id, skip_name_idx) {
+                continue;
+            }
+            scan.offer_name_id(id, scope);
+        }
+    } else if !parsed.match_case && !parsed.path_terms.is_empty() {
+        // Directory-first fast path for `path:`-only queries: scan unique
+        // names for the longest `\`-separated component, verify only matched
+        // directories, and walk their subtrees instead of calling `path_of`
+        // + `fold` on every entry in the volume.
+        if parsed.path_terms.iter().any(|t| t.contains(&b'/')) {
+            // `VolumeIndex::path_of` emits only `\`, never `/`.
+        } else if let Some(comp) = parsed
+            .path_terms
+            .iter()
+            .flat_map(|t| t.split(|&b| b == b'\\'))
+            .filter(|c| !c.is_empty())
+            .max_by_key(|c| c.len())
+            .map(|c| c.to_vec())
+        {
+            let driver = memmem::Finder::new(&comp);
+            let hay = index.folded_bytes();
+            let pairs = index.name_pairs();
+            let mut matched_dirs: FxHashSet<EntryIdx> = FxHashSet::default();
+            let mut direct_hits: Vec<EntryIdx> = Vec::new();
+            let mut cursor = 0usize;
+            let mut seeded = false;
+            let mut last_id = u32::MAX;
+            for pos in driver.find_iter(hay) {
+                let pos = pos as u32;
+                if pairs.is_empty() {
+                    break;
+                }
+                if !seeded {
+                    cursor = pairs
+                        .partition_point(|p| p.folded.off <= pos)
+                        .saturating_sub(1);
+                    seeded = true;
+                } else {
+                    while cursor + 1 < pairs.len() && pairs[cursor + 1].folded.off <= pos {
+                        cursor += 1;
+                    }
+                }
+                let id = cursor as u32;
+                if id == last_id {
+                    continue;
+                }
+                last_id = id;
+                for idx in index.name_chain(id) {
+                    if index.is_synthetic(idx) {
+                        continue;
+                    }
+                    if index.entry(idx).is_dir() {
+                        matched_dirs.insert(idx);
+                    } else {
+                        direct_hits.push(idx);
+                    }
+                }
+            }
+            // Keep only top-most matched directories so subtrees are disjoint
+            // and no entry is ever visited twice.
+            let top_dirs: FxHashSet<EntryIdx> = matched_dirs
+                .iter()
+                .copied()
+                .filter(|&d| !has_ancestor_in(index, d, &matched_dirs))
+                .collect();
+            let mut path_buf = Vec::new();
+            for &d in &top_dirs {
+                path_buf.clear();
+                if !matches!(
+                    index.path_of(d, &mut path_buf),
+                    crate::index::PathStatus::Ok
+                ) {
+                    continue; // unpresentable dir -> entire subtree unpresentable
+                }
+                let folded_d = fold(&path_buf);
+                let dir_satisfies_all = scan
+                    .compiled
+                    .path_finders
+                    .iter()
+                    .all(|f| f.find(&folded_d).is_some());
+                scan.offer(d, scope);
+                if dir_satisfies_all {
+                    scan.skip_path_terms = true;
+                    for child in index.subtree_entries(d) {
+                        scan.offer(child, scope);
+                    }
+                    scan.skip_path_terms = false;
+                } else {
+                    for child in index.subtree_entries(d) {
+                        scan.offer(child, scope);
+                    }
+                }
+            }
+            for idx in direct_hits {
+                if !has_ancestor_in(index, idx, &top_dirs) {
+                    scan.offer(idx, scope);
+                }
+            }
+        } else {
+            for idx in index.live_entries() {
                 scan.offer(idx, scope);
             }
         }
@@ -495,19 +775,24 @@ fn run_query_impl(
 impl Scan<'_> {
     /// Verifies all predicates for one candidate, returning it (with a
     /// pre-reconstructed path when path terms forced one) if it matches.
-    fn evaluate(&mut self, idx: EntryIdx, scope: Option<EntryIdx>) -> Option<Candidate> {
+    fn evaluate(
+        &mut self,
+        idx: EntryIdx,
+        scope: Option<EntryIdx>,
+        name_checked: bool,
+    ) -> Option<Candidate> {
         let Self {
             index,
             parsed,
             compiled,
             scope_memo,
-            dir_ok,
             cp_buf,
             ext_scratch,
+            skip_path_terms,
             ..
         } = self;
         let (index, parsed) = (*index, *parsed);
-        let has_path_terms = !parsed.path_terms.is_empty();
+        let has_path_terms = !parsed.path_terms.is_empty() && !*skip_path_terms;
         let entry = index.entry(idx);
         if !kind_matches(parsed.filters.kind, entry.is_dir()) {
             return None;
@@ -516,32 +801,34 @@ impl Scan<'_> {
             return None;
         }
 
-        // Name/wildcard predicates run against the precomputed folded name
-        // (case-insensitive) or the raw name (case-sensitive), matching how the
-        // needles were folded at parse time.
-        let hay_name = if parsed.match_case {
-            entry.name()
-        } else {
-            index.folded_name(idx)
-        };
-        if !compiled
-            .name_finders
-            .iter()
-            .all(|f| f.find(hay_name).is_some())
-        {
-            return None;
-        }
-        if !parsed
-            .wildcards
-            .iter()
-            .all(|w| w.matches_into(hay_name, cp_buf))
-        {
-            return None;
-        }
-        // The ext check folds the candidate extension, so it runs after the
-        // allocation-free name/wildcard predicates that reject most candidates.
-        if !ext_matches(&parsed.filters, entry.name(), ext_scratch) {
-            return None;
+        if !name_checked {
+            // Name/wildcard predicates run against the precomputed folded name
+            // (case-insensitive) or the raw name (case-sensitive), matching how
+            // the needles were folded at parse time.
+            let hay_name = if parsed.match_case {
+                entry.name()
+            } else {
+                index.folded_name(idx)
+            };
+            if !compiled
+                .name_finders
+                .iter()
+                .all(|f| f.find(hay_name).is_some())
+            {
+                return None;
+            }
+            if !parsed
+                .wildcards
+                .iter()
+                .all(|w| w.matches_into(hay_name, cp_buf))
+            {
+                return None;
+            }
+            // The ext check folds the candidate extension, so it runs after the
+            // allocation-free name/wildcard predicates that reject most candidates.
+            if !ext_matches(&parsed.filters, entry.name(), ext_scratch) {
+                return None;
+            }
         }
 
         if let Some(root) = scope
@@ -550,24 +837,10 @@ impl Scan<'_> {
             return None;
         }
 
-        // An entry whose parent has no presentable path (ancestry ends in lost+found)
-        // is dropped by the page loop. Reject it here so it never counts toward
-        // `total` and never occupies a page slot: otherwise `goz -n 10 report` can
-        // print nothing while reporting a non-zero total, and the same query without
-        // `-n` prints the real hits.
-        //
-        // Asks `path_status`, which shares `path_of`'s walk (so the two cannot
-        // drift) but builds no path, memoized per parent directory. Building the
-        // path here (`path_of` + a Vec per directory) doubled a broad query once
-        // the index held a single orphan, and a real volume always holds some
-        // (2026-10-05: 109 928 placeholders; synthetic 2.1M: 367 → 805 ms). Gated on `has_orphans` because an index with no live
-        // placeholder cannot contain an unpresentable entry: `has_orphans` is a
-        // single load, while the walk it guards is one `path_of` per distinct parent
-        // directory, which on a broad limited query is tens of thousands of walks
-        // the page (100 rows) would never have needed. Paying it unconditionally
-        // cost a broad limited query ~20%.
-        let ok = |p| index.path_status(p) == crate::index::PathStatus::Ok;
-        if index.has_orphans() && !*dir_ok.entry(entry.parent()).or_insert_with_key(|&p| ok(p)) {
+        // An entry with no presentable path (ancestry ends in lost+found or a
+        // cycle) is dropped by the page loop. Reject it here in O(1) via the
+        // index's exact orphan cache.
+        if !index.is_presentable(idx) {
             return None;
         }
 
@@ -700,6 +973,20 @@ pub fn entry_matches(
         }
     }
     true
+}
+
+/// Returns `true` if any strict ancestor of `node` is in `set`.
+fn has_ancestor_in(index: &VolumeIndex, node: EntryIdx, set: &FxHashSet<EntryIdx>) -> bool {
+    let mut cur = index.entry(node).parent();
+    let mut hops = 0usize;
+    while cur != crate::types::NIL && hops < 4096 {
+        if set.contains(&cur) {
+            return true;
+        }
+        cur = index.entry(cur).parent();
+        hops += 1;
+    }
+    false
 }
 
 /// Is `node` a descendant of `root`? Memoized parent walk.
@@ -868,540 +1155,5 @@ pub fn resolve_scope(index: &VolumeIndex, path: &[u8], match_case: bool) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::index::store::FrnMap;
-    use crate::index::{NTFS_ROOT_FRN, VolumeIndex};
-    use crate::query::parse::parse_query;
-    use crate::types::Frn;
-    use crate::usn::record::{FILE_ATTRIBUTE_DIRECTORY, ParsedUsnRecord, USN_REASON_FILE_CREATE};
-
-    fn frn(rec: u64) -> Frn {
-        Frn(rec | (1u64 << 48))
-    }
-
-    fn enum_rec(f: Frn, parent: Frn, name: &str, is_dir: bool) -> ParsedUsnRecord {
-        ParsedUsnRecord {
-            major_version: 2,
-            frn: f,
-            parent_frn: parent,
-            usn: 0,
-            timestamp_ft: 0,
-            reason: USN_REASON_FILE_CREATE,
-            attributes: if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { 0 },
-            name: name.as_bytes().to_vec(),
-            name_lossy: false,
-        }
-    }
-
-    /// Builds: docs/ (100), docs/sub/ (101), docs/sub/Report.PDF (102, 4KB),
-    /// docs/notes.txt (103, 200B), photo.JPG (104, 2MB) at root.
-    fn sample_index() -> VolumeIndex {
-        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
-        let root = NTFS_ROOT_FRN;
-        for r in [
-            enum_rec(frn(100), root, "docs", true),
-            enum_rec(frn(101), frn(100), "sub", true),
-            enum_rec(frn(102), frn(101), "Report.PDF", false),
-            enum_rec(frn(103), frn(100), "notes.txt", false),
-            enum_rec(frn(104), root, "photo.JPG", false),
-        ] {
-            idx.insert_enum(&r);
-        }
-        // Enrich sizes via the layout path.
-        set_size(&mut idx, frn(102), 4096);
-        set_size(&mut idx, frn(103), 200);
-        set_size(&mut idx, frn(104), 2 * 1024 * 1024);
-        idx
-    }
-
-    /// An orphan: a real file whose parent was never seen, so the parent is a
-    /// placeholder under lost+found and the file has no presentable path.
-    /// Reachable whenever a genuine gap exists (journal wrap, missed parent
-    /// record, FRN sequence mismatch), and densest during bootstrap and rescan,
-    /// which are exactly the windows the server still queries.
-    fn index_with_orphans() -> VolumeIndex {
-        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
-        let root = NTFS_ROOT_FRN;
-        // Two presentable hits.
-        idx.insert_enum(&enum_rec(frn(100), root, "real1.log", false));
-        idx.insert_enum(&enum_rec(frn(101), root, "real2.log", false));
-        // Three orphans: parent 999 is never inserted, so it is synthesized as a
-        // placeholder under lost+found and path_of on it is not Ok.
-        for (f, n) in [
-            (200, "ghost1.log"),
-            (201, "ghost2.log"),
-            (202, "ghost3.log"),
-        ] {
-            idx.insert_enum(&enum_rec(frn(f), frn(999), n, false));
-        }
-        idx
-    }
-
-    /// `total` and the page must count the same things.
-    ///
-    /// The page loop drops any hit whose parent has no presentable path, but
-    /// `total` was counted before that and the orphans still occupied page slots.
-    /// So an unlimited query returned the 2 real hits while a limited one spent
-    /// its whole page on orphans and returned NOTHING, with total claiming 5.
-    /// Silent: the user sees an empty result for a file that exists.
-    #[test]
-    fn orphans_are_excluded_from_total_and_never_eat_the_page() {
-        let idx = index_with_orphans();
-        let parsed = parse_query("log").unwrap();
-
-        let all = run_query(
-            &idx,
-            &parsed,
-            None,
-            SortSpec::default_for(SortKey::Name),
-            0,
-            None,
-        );
-        assert_eq!(all.hits.len(), 2, "only the presentable files are hits");
-        assert_eq!(
-            all.total, 2,
-            "total must count what the page can actually return, not orphans"
-        );
-
-        // The failing case: a limit small enough that orphans would have filled it.
-        for key in [SortKey::Name, SortKey::Path] {
-            let page = run_query(&idx, &parsed, None, SortSpec::default_for(key), 0, Some(3));
-            assert_eq!(
-                page.hits.len(),
-                2,
-                "{key:?}: a limited query must still return the real hits"
-            );
-            assert_eq!(
-                page.total, 2,
-                "{key:?}: total must not count dropped orphans"
-            );
-        }
-    }
-
-    fn set_size(idx: &mut VolumeIndex, f: Frn, size: u64) {
-        use crate::layout::{LayoutFile, LayoutName};
-        // Reuse the existing name/parent by reading them back.
-        let head = idx.head_of(f).unwrap();
-        let e = idx.entry(head);
-        let name = e.name().to_vec();
-        let parent_frn = idx.entry(e.parent()).frn();
-        idx.enrich(&LayoutFile {
-            frn: f,
-            attributes: 0x20,
-            size: Some(size),
-            mtime_ft: Some(1000),
-            names: vec![LayoutName {
-                parent_frn,
-                name,
-                name_lossy: false,
-                dos_only: false,
-            }],
-        });
-    }
-
-    fn run(idx: &VolumeIndex, query: &str) -> Vec<String> {
-        let parsed = parse_query(query).unwrap();
-        let out = run_query(idx, &parsed, None, SortSpec::default(), 0, None);
-        out.hits
-            .iter()
-            .map(|h| crate::wtf8::to_string_lossy(&h.path))
-            .collect()
-    }
-
-    /// Streaming top-k (`Scan::keep`) must return exactly the first `k` rows of
-    /// the full ordering, and the full `total`, for every non-path sort, both
-    /// directions, and pages smaller than, equal to and larger than the match set.
-    #[test]
-    fn streamed_page_equals_prefix_of_full_order() {
-        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
-        let root = NTFS_ROOT_FRN;
-        let n = 300u64;
-        for i in 0..n {
-            // Scrambled names so scan order is not sort order; sizes repeat so
-            // the size sort has ties to break.
-            let name = format!("Er{:03}.txt", (i * 7919) % n);
-            idx.insert_enum(&enum_rec(frn(100 + i), root, &name, false));
-            idx.insert_enum(&enum_rec(frn(1000 + i), root, &format!("zz{i}"), false));
-        }
-        for i in 0..n {
-            set_size(&mut idx, frn(100 + i), (i * 37) % 11);
-        }
-        let parsed = parse_query("er").unwrap();
-        for key in [SortKey::Name, SortKey::Size, SortKey::DateModified] {
-            for dir in [SortDir::Asc, SortDir::Desc] {
-                let sort = SortSpec { key, dir };
-                let full = run_query(&idx, &parsed, None, sort, 0, None);
-                assert_eq!(full.total, n);
-                for k in [1u32, 2, 7, 50, 299, 300, 301] {
-                    let page = run_query(&idx, &parsed, None, sort, 0, Some(k));
-                    assert_eq!(page.total, n, "{key:?}/{dir:?} k={k}: total");
-                    let want = &full.hits[..(k as usize).min(full.hits.len())];
-                    assert_eq!(page.hits, want, "{key:?}/{dir:?} k={k}");
-                    let off = run_query(&idx, &parsed, None, sort, 3, Some(k));
-                    let want = &full.hits[3.min(n as usize)..(3 + k as usize).min(n as usize)];
-                    assert_eq!(off.hits, want, "{key:?}/{dir:?} k={k} offset 3");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn case_insensitive_substring_over_names() {
-        let idx = sample_index();
-        assert_eq!(run(&idx, "report"), vec!["docs\\sub\\Report.PDF"]);
-        assert_eq!(run(&idx, "REPORT"), vec!["docs\\sub\\Report.PDF"]);
-    }
-
-    #[test]
-    fn multi_term_and() {
-        let idx = sample_index();
-        // Both terms must be substrings of the same name.
-        assert!(run(&idx, "notes zzz").is_empty()); // "zzz" is in no name
-        assert_eq!(run(&idx, "notes txt"), vec!["docs\\notes.txt"]);
-    }
-
-    #[test]
-    fn ext_filter() {
-        let idx = sample_index();
-        assert_eq!(run(&idx, "ext:pdf"), vec!["docs\\sub\\Report.PDF"]);
-        let mut jpg = run(&idx, "ext:jpg");
-        jpg.sort();
-        assert_eq!(jpg, vec!["photo.JPG"]);
-    }
-
-    #[test]
-    fn size_filter_excludes_unknown_and_out_of_range() {
-        let idx = sample_index();
-        // > 1MB → only the 2MB photo.
-        assert_eq!(run(&idx, "size:>1mb"), vec!["photo.JPG"]);
-        // tiny (≤10KB) → notes (200B) and report (4KB), not the 2MB photo.
-        let mut tiny = run(&idx, "size:tiny");
-        tiny.sort();
-        assert_eq!(tiny, vec!["docs\\notes.txt", "docs\\sub\\Report.PDF"]);
-    }
-
-    #[test]
-    fn kind_filters() {
-        let idx = sample_index();
-        let mut folders = run(&idx, "folder:");
-        folders.sort();
-        assert_eq!(folders, vec!["docs", "docs\\sub"]);
-    }
-
-    #[test]
-    fn wildcard_whole_name() {
-        let idx = sample_index();
-        assert_eq!(run(&idx, "*.pdf"), vec!["docs\\sub\\Report.PDF"]);
-        assert!(run(&idx, "*.zip").is_empty());
-    }
-
-    #[test]
-    fn path_term_matches_full_path() {
-        let idx = sample_index();
-        let mut hits = run(&idx, "docs\\sub");
-        hits.sort();
-        // Every entry whose full path contains "docs\sub".
-        assert_eq!(hits, vec!["docs\\sub", "docs\\sub\\Report.PDF"]);
-    }
-
-    #[test]
-    fn scope_restricts_to_descendants() {
-        let idx = sample_index();
-        let parsed = parse_query("").unwrap();
-        let scope = resolve_scope(&idx, b"docs\\sub", false).unwrap();
-        let out = run_query(&idx, &parsed, Some(scope), SortSpec::default(), 0, None);
-        let paths: Vec<String> = out
-            .hits
-            .iter()
-            .map(|h| crate::wtf8::to_string_lossy(&h.path))
-            .collect();
-        assert_eq!(paths, vec!["docs\\sub\\Report.PDF"]); // descendants only, not "docs\sub" itself
-    }
-
-    /// Turkish names match without their accents, and accent-only sibling
-    /// folders stay distinct as scopes (typed accents pick the twin).
-    #[test]
-    fn accents_fold_for_names_but_scope_twins_stay_distinct() {
-        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
-        let root = NTFS_ROOT_FRN;
-        for r in [
-            enum_rec(frn(100), root, "Özet", true),
-            enum_rec(frn(101), root, "Ozet", true),
-            enum_rec(frn(102), frn(100), "hikâye.docx", false),
-            enum_rec(frn(103), frn(101), "düz.txt", false),
-            enum_rec(frn(104), root, "Kâtip", true),
-            enum_rec(frn(105), frn(104), "a.txt", false),
-        ] {
-            idx.insert_enum(&r);
-        }
-        assert_eq!(run(&idx, "hikaye"), vec!["Özet\\hikâye.docx"]);
-        assert_eq!(run(&idx, "HİKÂYE"), vec!["Özet\\hikâye.docx"]);
-        let ad = |e| crate::wtf8::to_string_lossy(idx.entry(e).name());
-        assert_eq!(
-            ad(resolve_scope(&idx, "özet".as_bytes(), false).unwrap()),
-            "Özet"
-        );
-        assert_eq!(ad(resolve_scope(&idx, b"OZET", false).unwrap()), "Ozet");
-        // A single candidate scopes without typed accents.
-        assert_eq!(ad(resolve_scope(&idx, b"katip", false).unwrap()), "Kâtip");
-    }
-
-    #[test]
-    fn sort_path_orders_by_parent_then_name() {
-        let idx = sample_index();
-        let parsed = parse_query("").unwrap();
-        let out = run_query(
-            &idx,
-            &parsed,
-            None,
-            SortSpec {
-                key: SortKey::Path,
-                dir: SortDir::Asc,
-            },
-            0,
-            None,
-        );
-        let paths: Vec<String> = out
-            .hits
-            .iter()
-            .map(|h| crate::wtf8::to_string_lossy(&h.path))
-            .collect();
-        // Root-level entries (empty parent) sort first, then docs\, then docs\sub\.
-        assert_eq!(
-            paths,
-            vec![
-                "docs",
-                "photo.JPG",
-                "docs\\notes.txt",
-                "docs\\sub",
-                "docs\\sub\\Report.PDF",
-            ]
-        );
-    }
-
-    #[test]
-    fn offset_and_limit_paginate_but_total_is_full_count() {
-        let idx = sample_index();
-        let parsed = parse_query("").unwrap();
-        let out = run_query(
-            &idx,
-            &parsed,
-            None,
-            SortSpec {
-                key: SortKey::Name,
-                dir: SortDir::Asc,
-            },
-            1,
-            Some(2),
-        );
-        assert_eq!(out.total, 5);
-        assert_eq!(out.hits.len(), 2);
-    }
-
-    /// Ordering under the index lock earns its keep only when the limit really
-    /// slices the match set: picking the survivors needs the index, and only
-    /// that many paths get reconstructed. A page that already covers every
-    /// match has nothing to pick, so the executor must hand the ordering back
-    /// rather than do it while the caller holds the lock.
-    ///
-    /// Regression: the daemon chose by `limit.is_none()`, so a client asking for
-    /// everything as a NUMBER (`-n 4294967295`, or any limit at or above the
-    /// match count) took the in-lock path and sorted the entire set with the
-    /// volume's tail thread blocked behind it. The protection was one number
-    /// away from being skipped.
-    #[test]
-    fn a_page_covering_every_match_defers_the_sort() {
-        let idx = sample_index();
-        let parsed = parse_query("").unwrap();
-        let sort = SortSpec::default_for(SortKey::Name);
-        let total = run_query(&idx, &parsed, None, sort, 0, None).total as u32;
-        assert!(total > 1, "fixture must have several matches to slice");
-
-        for limit in [None, Some(u32::MAX), Some(total), Some(total + 1)] {
-            let out = run_query_deferrable(&idx, &parsed, None, sort, 0, limit);
-            assert!(
-                !out.sorted,
-                "limit {limit:?} covers all {total} matches; ordering must be deferred off-lock"
-            );
-            assert_eq!(
-                out.hits.len(),
-                total as usize,
-                "limit {limit:?}: a covering page still returns every match"
-            );
-        }
-
-        // A limit that genuinely slices still orders here, where the index is
-        // available to pick which matches survive.
-        let sliced = run_query_deferrable(&idx, &parsed, None, sort, 0, Some(total - 1));
-        assert!(sliced.sorted, "a real slice must still order in-lock");
-        assert_eq!(sliced.hits.len(), total as usize - 1);
-
-        // `run_query` keeps its unconditional promise for direct callers.
-        assert!(
-            run_query(&idx, &parsed, None, sort, 0, Some(u32::MAX)).sorted,
-            "run_query must always return sorted hits"
-        );
-    }
-
-    #[test]
-    fn case_sensitive_query_respects_case() {
-        let idx = sample_index();
-        // Report.PDF has capital R; case: makes "report" not match.
-        assert!(run(&idx, "report case:").is_empty());
-        assert_eq!(run(&idx, "Report case:"), vec!["docs\\sub\\Report.PDF"]);
-    }
-
-    #[test]
-    fn ext_filter_is_case_insensitive_even_under_case_directive() {
-        // Regression: Report.PDF has an uppercase extension; ext: is always
-        // case-insensitive, even when the query is otherwise case-sensitive.
-        let idx = sample_index();
-        assert_eq!(
-            run(&idx, "Report ext:pdf case:"),
-            vec!["docs\\sub\\Report.PDF"]
-        );
-        assert_eq!(
-            run(&idx, "Report ext:PDF case:"),
-            vec!["docs\\sub\\Report.PDF"]
-        );
-    }
-
-    /// `entry_matches` (the index-free predicate a partitioning client applies to
-    /// a scope folder's direct entries) must select exactly the set the engine
-    /// selects, for every predicate kind: name terms, wildcards, ext, size, kind,
-    /// path terms (volume-relative!) and case.
-    #[test]
-    fn entry_matches_agrees_with_engine() {
-        let mut idx = sample_index();
-        let root = NTFS_ROOT_FRN;
-        for r in [
-            enum_rec(frn(105), root, "Ödev Notları", true),
-            enum_rec(frn(106), frn(105), "İŞ.txt", false),
-            enum_rec(frn(107), frn(105), "rapor.tar.gz", false),
-            enum_rec(frn(108), frn(101), "noext", false),
-        ] {
-            idx.insert_enum(&r);
-        }
-        set_size(&mut idx, frn(106), 10);
-        set_size(&mut idx, frn(107), 5000);
-        let every = run_query(
-            &idx,
-            &parse_query("").unwrap(),
-            None,
-            SortSpec::default(),
-            0,
-            None,
-        );
-        assert!(every.hits.len() >= 9);
-        for q in [
-            "",
-            "report",
-            "REPORT",
-            "o",
-            "o t",
-            "*.pdf",
-            "*.PDF case:",
-            "r*",
-            "?????.txt",
-            "ext:pdf",
-            "ext:txt;gz",
-            "ext:gz",
-            "size:>1kb",
-            "size:<300",
-            "file:",
-            "folder:",
-            "folder: o",
-            "docs\\sub",
-            "docs\\",
-            "\\report",
-            "ödev",
-            "iş",
-            "Report case:",
-            "report case:",
-            "noext",
-            "file: ext:txt notes",
-        ] {
-            let parsed = parse_query(q).unwrap();
-            let engine: BTreeSet<Vec<u8>> =
-                run_query(&idx, &parsed, None, SortSpec::default(), 0, None)
-                    .hits
-                    .into_iter()
-                    .map(|h| h.path)
-                    .collect();
-            let filtered: BTreeSet<Vec<u8>> = every
-                .hits
-                .iter()
-                .filter(|h| {
-                    let ns = h
-                        .path
-                        .iter()
-                        .rposition(|&b| b == b'\\')
-                        .map_or(0, |i| i + 1);
-                    entry_matches(&parsed, &h.path[ns..], &h.path, h.is_dir, h.size)
-                })
-                .map(|h| h.path.clone())
-                .collect();
-            assert_eq!(engine, filtered, "query {q:?}");
-        }
-    }
-
-    // -- oracle property test --------------------------------------------
-
-    use proptest::prelude::*;
-
-    /// A flat index of random-named files at the root.
-    fn flat_index(names: &[String]) -> VolumeIndex {
-        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
-        for (i, n) in names.iter().enumerate() {
-            idx.insert_enum(&enum_rec(frn(1000 + i as u64), NTFS_ROOT_FRN, n, false));
-        }
-        idx
-    }
-
-    /// Naive oracle: a file matches iff its folded name contains every folded
-    /// term as a substring.
-    fn oracle(names: &[String], terms: &[String]) -> BTreeSet<String> {
-        names
-            .iter()
-            .filter(|n| {
-                let fn_ = crate::fold::fold(n.as_bytes());
-                terms.iter().all(|t| {
-                    let ft = crate::fold::fold(t.as_bytes());
-                    fn_.windows(ft.len().max(1)).any(|w| w == ft.as_slice()) || ft.is_empty()
-                })
-            })
-            .cloned()
-            .collect()
-    }
-
-    use std::collections::BTreeSet;
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(200))]
-
-        /// The engine's name-term matching agrees with the naive oracle over
-        /// random corpora and needles (mixed case, unicode letters).
-        #[test]
-        fn matcher_agrees_with_oracle(
-            names in prop::collection::vec("[a-zA-Zçğ0-9._]{1,10}", 1..30),
-            terms in prop::collection::vec("[a-zA-Zçğ]{1,4}", 0..3),
-        ) {
-            // Names must be unique so a path set is a faithful comparison.
-            let mut uniq: Vec<String> = Vec::new();
-            for (i, n) in names.iter().enumerate() {
-                uniq.push(format!("{n}_{i}"));
-            }
-            let idx = flat_index(&uniq);
-            let query = terms.join(" ");
-            let parsed = parse_query(&query).unwrap();
-            let out = run_query(&idx, &parsed, None, SortSpec::default(), 0, None);
-            let engine: BTreeSet<String> = out
-                .hits
-                .iter()
-                .map(|h| crate::wtf8::to_string_lossy(&h.path))
-                .collect();
-            prop_assert_eq!(engine, oracle(&uniq, &terms));
-        }
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

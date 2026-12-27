@@ -23,8 +23,13 @@ use crate::layout::LayoutFile;
 use crate::types::{EntryIdx, Frn, NIL};
 use crate::usn::record::FILE_ATTRIBUTE_DIRECTORY;
 use crate::usn::{ParsedUsnRecord, UsnOp, ops_for};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::sync::OnceLock;
+
+#[path = "orphan.rs"]
+mod orphan;
+use orphan::OrphanCache;
 
 /// NTFS reserves MFT record 5 for the volume root directory.
 pub const NTFS_ROOT_FRN: Frn = Frn(0x0005_0000_0000_0005);
@@ -218,6 +223,14 @@ pub struct VolumeIndex {
     /// happens both live here and `child_dir` disambiguates by comparing the
     /// actual folded names.
     dir_children: FxHashMap<(EntryIdx, u64), SmallVec<[EntryIdx; 1]>>,
+    /// Live entries currently marked `CHAIN_DETACHED` (severed by
+    /// `sever_children` after a stale-slot directory reclaim).
+    detached_entries: FxHashSet<EntryIdx>,
+    /// Lazily-built exact cache of non-presentable and synthetic entries.
+    orphan_cache: OnceLock<OrphanCache>,
+    /// Set only by test-only `force_parent` (which can introduce cycles not
+    /// reachable through `lost_found` or `detached_entries`).
+    forced_cycle: bool,
 }
 
 impl VolumeIndex {
@@ -263,6 +276,9 @@ impl VolumeIndex {
             stats: IndexStats::default(),
             dirty: 0,
             dir_children: FxHashMap::default(),
+            detached_entries: FxHashSet::default(),
+            orphan_cache: OnceLock::new(),
+            forced_cycle: false,
         };
         this.link_same_name(root, root_name);
         this.link_same_name(lost_found, lf_name);
@@ -588,6 +604,8 @@ impl VolumeIndex {
     #[cfg(test)]
     pub fn force_parent(&mut self, idx: EntryIdx, parent: EntryIdx) {
         self.entries.set_parent(idx, parent);
+        self.forced_cycle = true;
+        self.invalidate_orphan_cache();
     }
 
     /// The invariant every mutation must preserve: the incrementally-maintained
@@ -679,6 +697,8 @@ impl VolumeIndex {
         if flags.contains(EntryFlags::CHAIN_DETACHED) {
             self.entries
                 .set_flags(idx, flags.with(EntryFlags::CHAIN_DETACHED, false));
+            self.detached_entries.remove(&idx);
+            self.invalidate_orphan_cache();
         }
     }
 
@@ -719,6 +739,7 @@ impl VolumeIndex {
     /// mutation can cross-link a reused slot's chain.
     fn sever_children(&mut self, dir: EntryIdx) {
         let mut cur = self.entries.first_child(dir);
+        let mut severed = false;
         while cur != NIL {
             let next = self.entries.next_child(cur);
             self.entries.set_next_child(cur, NIL);
@@ -726,9 +747,14 @@ impl VolumeIndex {
             let flags = self.entries.flags(cur);
             self.entries
                 .set_flags(cur, flags.with(EntryFlags::CHAIN_DETACHED, true));
+            self.detached_entries.insert(cur);
+            severed = true;
             cur = next;
         }
         self.entries.set_first_child(dir, NIL);
+        if severed {
+            self.invalidate_orphan_cache();
+        }
     }
 
     /// O(1) removal from the doubly-linked same-name chain. Must run BEFORE
@@ -827,6 +853,7 @@ impl VolumeIndex {
         self.link_child(idx);
         self.by_frn.set(record, idx);
         self.dir_index_insert(idx);
+        self.maybe_invalidate_orphan_cache(idx, parent_idx);
         self.dirty += 1;
         UpsertResult::Ok
     }
@@ -839,6 +866,7 @@ impl VolumeIndex {
         name_lossy: bool,
         is_dir: bool,
     ) {
+        let old_parent = self.entries.parent(idx);
         // Drop the OLD (parent, name) dir key before the fields are overwritten;
         // re-index under the NEW ones afterward. This covers rename, a
         // placeholder being filled in, and dir↔file transitions uniformly.
@@ -864,6 +892,10 @@ impl VolumeIndex {
         if was_placeholder {
             // The real record arrived and moved it out of lost+found.
             self.live_placeholders = self.live_placeholders.saturating_sub(1);
+            self.invalidate_orphan_cache();
+        } else {
+            self.maybe_invalidate_orphan_cache(idx, old_parent);
+            self.maybe_invalidate_orphan_cache(idx, parent_idx);
         }
         self.dir_index_insert(idx);
         self.dirty += 1;
@@ -917,6 +949,7 @@ impl VolumeIndex {
         self.by_frn.set(record, idx);
         self.stats.placeholders_created += 1;
         self.live_placeholders += 1;
+        self.invalidate_orphan_cache();
         self.dirty += 1;
         idx
     }
@@ -941,6 +974,9 @@ impl VolumeIndex {
             if self.entries.flags(cur).contains(EntryFlags::PLACEHOLDER) {
                 self.live_placeholders = self.live_placeholders.saturating_sub(1);
             }
+            let cur_parent = self.entries.parent(cur);
+            self.detached_entries.remove(&cur);
+            self.maybe_invalidate_orphan_cache(cur, cur_parent);
             self.dir_index_remove(cur); // while the name/parent are still readable
             self.unlink_same_name(cur);
             self.unlink_child(cur);
@@ -979,6 +1015,7 @@ impl VolumeIndex {
             .alloc(frn, parent_idx, id, flags, SIZE_UNKNOWN, MTIME_UNKNOWN, NIL);
         self.link_same_name(idx, id);
         self.link_child(idx);
+        self.maybe_invalidate_orphan_cache(idx, parent_idx);
         let record = frn.record_number();
         if let Some(head) = self.by_frn.get(record) {
             let mut tail = head;
@@ -1049,6 +1086,9 @@ impl VolumeIndex {
         // Tombstone entries that no desired link matched.
         for (i, &e) in current.iter().enumerate() {
             if !used[i] {
+                let e_parent = self.entries.parent(e);
+                self.detached_entries.remove(&e);
+                self.maybe_invalidate_orphan_cache(e, e_parent);
                 self.dir_index_remove(e);
                 self.unlink_same_name(e);
                 self.unlink_child(e);
@@ -1105,6 +1145,7 @@ impl VolumeIndex {
             debug_assert_ne!(new_id, NIL, "live entry referenced a dead name id");
             self.entries.set_name_id(idx, new_id);
         }
+        self.invalidate_orphan_cache();
     }
 
     /// Per-component heap accounting for this index. O(directories) for the
@@ -1156,6 +1197,7 @@ impl VolumeIndex {
     pub fn optimize_storage(&mut self) {
         self.by_frn.densify_if_smaller();
         self.shrink_to_fit();
+        let _ = self.orphan_cache();
     }
 
     // -- folded-arena query support --------------------------------------
@@ -1173,6 +1215,21 @@ impl VolumeIndex {
     #[inline]
     pub fn folded_name(&self, idx: EntryIdx) -> &[u8] {
         self.names.folded_bytes_of(self.entries.name_id(idx))
+    }
+
+    #[inline]
+    pub(crate) fn raw_name(&self, id: NameId) -> &[u8] {
+        self.names.raw_bytes(id)
+    }
+
+    #[inline]
+    pub(crate) fn folded_name_by_id(&self, id: NameId) -> &[u8] {
+        self.names.folded_bytes_of(id)
+    }
+
+    #[inline]
+    pub(crate) fn ext_name_ids(&self, folded_ext: &[u8]) -> &[NameId] {
+        self.names.ext_ids(folded_ext)
     }
 
     /// The interned pairs, indexed by [`NameId`], `folded.off` ascending: the

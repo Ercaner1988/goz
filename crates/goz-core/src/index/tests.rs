@@ -223,6 +223,10 @@ fn parent_slot_reuse_never_leaks_the_stale_chain() {
         "ghost.txt outlived its directory: {:?}",
         path_set(&idx)
     );
+    assert!(
+        idx.orphan_cache_matches_rebuild(),
+        "orphan cache drifted after parent slot reuse"
+    );
 }
 
 #[test]
@@ -660,11 +664,13 @@ proptest! {
                 prop_assert!(idx.dir_index_matches_rebuild(), "dir index drifted after apply");
                 prop_assert!(idx.name_chains_match_rebuild(), "name chains drifted after apply");
                 prop_assert!(idx.child_chains_match_rebuild(), "child chains drifted after apply");
+                prop_assert!(idx.orphan_cache_matches_rebuild(), "orphan cache drifted after apply");
                 idx.apply_batch(std::slice::from_ref(&rec)); // idempotent replay
                 prop_assert_eq!(path_set(&idx), model.path_set());
                 prop_assert!(idx.dir_index_matches_rebuild(), "dir index drifted after replay");
                 prop_assert!(idx.name_chains_match_rebuild(), "name chains drifted after replay");
                 prop_assert!(idx.child_chains_match_rebuild(), "child chains drifted after replay");
+                prop_assert!(idx.orphan_cache_matches_rebuild(), "orphan cache drifted after replay");
             }
         }
     }

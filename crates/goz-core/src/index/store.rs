@@ -99,6 +99,11 @@ pub(crate) struct NameStore {
     /// raw bytes → id. Stores only the id (4 bytes/name); key bytes live in
     /// the arenas and are compared through `raw_bytes`.
     by_bytes: hashbrown::HashTable<NameId>,
+    /// Hash of folded extension (bytes after last `.`, no dot) → all `NameId`s
+    /// ever allocated with that extension. Dead ids stay until compaction
+    /// (`head[id] == NIL`, so `name_chain` skips them in O(1)) to keep
+    /// `release` O(1). Turns multi-`ext:` queries into O(ext_count) lookups.
+    by_ext: FxHashMap<u64, Vec<NameId>>,
     /// Dead bytes in `raw` + `folded`, the compaction cue.
     garbage: usize,
 }
@@ -108,6 +113,15 @@ fn hash_bytes(b: &[u8]) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     b.hash(&mut h);
     h.finish()
+}
+
+/// Hash of the folded extension (bytes after the last ASCII `.`, excluding
+/// empty extensions). ASCII `.` is invariant under `fold`, so this matches
+/// `ext_matches` on the raw name.
+fn ext_hash_of_folded(folded: &[u8]) -> Option<u64> {
+    let dot = folded.iter().rposition(|&b| b == b'.')?;
+    let ext = &folded[dot + 1..];
+    (!ext.is_empty()).then(|| hash_bytes(ext))
 }
 
 /// `NameStore::raw_bytes` over explicit tables: the intern table's rehash
@@ -181,6 +195,9 @@ impl NameStore {
         by_bytes.insert_unique(hash, id, |&i| {
             hash_bytes(raw_bytes_in(pairs, raw_buf, folded_buf, i))
         });
+        if let Some(ext_hash) = ext_hash_of_folded(&folded_bytes) {
+            self.by_ext.entry(ext_hash).or_default().push(id);
+        }
         id
     }
 
@@ -240,6 +257,23 @@ impl NameStore {
     #[inline]
     pub(crate) fn set_chain_head(&mut self, id: NameId, e: EntryIdx) {
         self.head[id as usize] = e;
+    }
+
+    #[inline]
+    pub(crate) fn refcount(&self, id: NameId) -> u32 {
+        self.refcount[id as usize]
+    }
+
+    /// `NameId`s whose folded extension matches `folded_ext` (may include dead
+    /// ids until compaction and rare hash collisions; callers verify).
+    #[inline]
+    pub(crate) fn ext_ids(&self, folded_ext: &[u8]) -> &[NameId] {
+        if folded_ext.is_empty() {
+            return &[];
+        }
+        self.by_ext
+            .get(&hash_bytes(folded_ext))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Drops one reference to `id`. When the last reference goes, the name's
@@ -337,14 +371,22 @@ impl NameStore {
         self.head = c.head;
         self.garbage = 0;
         let mut table = hashbrown::HashTable::with_capacity(self.pairs.len());
+        let mut by_ext: FxHashMap<u64, Vec<NameId>> = FxHashMap::default();
         let (pairs, raw, folded) = (&self.pairs, &self.raw, &self.folded);
         for id in 0..pairs.len() as NameId {
             let hash = hash_bytes(raw_bytes_in(pairs, raw, folded, id));
             table.insert_unique(hash, id, |&i| {
                 hash_bytes(raw_bytes_in(pairs, raw, folded, i))
             });
+            let f = pairs[id as usize].folded;
+            if let Some(ext_hash) =
+                ext_hash_of_folded(&folded[f.off as usize..f.off as usize + f.len as usize])
+            {
+                by_ext.entry(ext_hash).or_default().push(id);
+            }
         }
         self.by_bytes = table;
+        self.by_ext = by_ext;
         c.remap
     }
 
@@ -356,16 +398,25 @@ impl NameStore {
         ComponentBytes::of_vec(&self.folded)
     }
 
-    /// Per-name table bytes (pairs + refcounts + chain heads + intern table).
+    /// Per-name table bytes (pairs + refcounts + chain heads + intern table + ext index).
     pub(crate) fn tables_mem(&self) -> ComponentBytes {
         let intern_per = (size_of::<NameId>() + 1) as u64;
         let intern_buckets = ((self.by_bytes.capacity() as u64 * 8) / 7).next_power_of_two();
+        let ext_buckets = ((self.by_ext.capacity() as u64 * 8) / 7).next_power_of_two();
+        let ext_entry_per = (size_of::<(u64, Vec<NameId>)>() + 1) as u64;
+        let mut ext_used = self.by_ext.len() as u64 * ext_entry_per;
+        let mut ext_alloc = ext_buckets * ext_entry_per;
+        for ids in self.by_ext.values() {
+            let cb = ComponentBytes::of_vec(ids);
+            ext_used += cb.used;
+            ext_alloc += cb.allocated;
+        }
         ComponentBytes::of_vec(&self.pairs)
             + ComponentBytes::of_vec(&self.refcount)
             + ComponentBytes::of_vec(&self.head)
             + ComponentBytes {
-                used: self.by_bytes.len() as u64 * intern_per,
-                allocated: intern_buckets * intern_per,
+                used: self.by_bytes.len() as u64 * intern_per + ext_used,
+                allocated: intern_buckets * intern_per + ext_alloc,
             }
     }
 
@@ -384,12 +435,17 @@ impl NameStore {
         shrink_vec(&mut self.head);
         let Self {
             by_bytes,
+            by_ext,
             pairs,
             raw,
             folded,
             ..
         } = self;
         by_bytes.shrink_to_fit(|&id| hash_bytes(raw_bytes_in(pairs, raw, folded, id)));
+        for ids in by_ext.values_mut() {
+            ids.shrink_to_fit();
+        }
+        by_ext.shrink_to_fit();
     }
 }
 
